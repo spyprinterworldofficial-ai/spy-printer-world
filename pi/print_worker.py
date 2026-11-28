@@ -27,6 +27,7 @@ import requests
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from supabase import create_client, Client
+from postgrest.types import ReturnMethod
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
 
@@ -36,6 +37,7 @@ except Exception as e:  # missing libs on a Pi that hasn't been upgraded yet
     ai_engine = None
     print(f"[startup] AI features disabled: {e}")
 
+import realtime_wake
 import inspector  # mandatory: nothing reaches the printer without passing it (fail closed)
 from inspector import FileRejected
 
@@ -111,8 +113,12 @@ SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 PRINTER_ID = os.environ["PRINTER_ID"]
 CUPS_PRINTER_NAME = os.environ["CUPS_PRINTER_NAME"]
-POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "5"))      # heartbeat
-PRINT_POLL_SECONDS = float(os.environ.get("PRINT_POLL_SECONDS", "1"))         # how soon a paid job is picked up
+# Every request counts against the Supabase plan (egress + logs). Supabase Realtime tells the worker when a job is
+# uploaded or paid, so it only polls fast while something is happening; idle, it checks every IDLE_POLL_SECONDS.
+POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "15"))     # heartbeat (kiosk: offline after 45 s)
+PRINT_POLL_SECONDS = float(os.environ.get("PRINT_POLL_SECONDS", "1"))         # while printing / jobs waiting
+IDLE_POLL_SECONDS = float(os.environ.get("IDLE_POLL_SECONDS", "30"))          # idle, Realtime connected
+FALLBACK_POLL_SECONDS = float(os.environ.get("FALLBACK_POLL_SECONDS", "3"))   # idle, Realtime not connected
 
 STORAGE_BUCKET = "print-files"
 COUNT_WORKERS = max(1, int(os.environ.get("COUNT_WORKERS", "2")))        # file checks that may run at once (Pi has 4 cores)
@@ -230,11 +236,11 @@ def heartbeat_loop():
             base = {"pi_internet_online": online, "pi_printer_connected": printer_ok, "last_heartbeat": "now()"}
             ok = False
             try:
-                client.table("printers").update({**base, **caps}).eq("id", PRINTER_ID).execute()
+                client.table("printers").update({**base, **caps}, returning=ReturnMethod.minimal).eq("id", PRINTER_ID).execute()
                 ok = True
             except Exception as e:
                 try:  # capability columns missing (migration not run yet) — keep the heartbeat alive
-                    client.table("printers").update(base).eq("id", PRINTER_ID).execute()
+                    client.table("printers").update(base, returning=ReturnMethod.minimal).eq("id", PRINTER_ID).execute()
                     ok = True
                     if not warned:
                         print(f"[heartbeat] capability columns missing, run the AI migration ({e})")
@@ -753,12 +759,37 @@ def process_job(job: dict):
 
 # ---------------------------------------------------------------- main loop
 
+count_wake, print_wake = threading.Event(), threading.Event()
+watcher = None  # realtime_wake.JobWatcher, started in main_loop
+
+
+def on_job_change(status):
+    """Realtime: a job of this printer changed. None = reconnected, check everything."""
+    if status in (None, "COUNTING"):
+        count_wake.set()
+    if status in (None, "PAID"):
+        print_wake.set()
+
+
+def wait_for_work(wake: threading.Event, busy: bool, fast: float):
+    """Fast while something is happening; otherwise wait for Realtime's nudge (or the idle safety check)."""
+    if busy:
+        timeout = fast
+    elif watcher is not None and watcher.connected:
+        timeout = IDLE_POLL_SECONDS
+    else:
+        timeout = FALLBACK_POLL_SECONDS
+    wake.wait(timeout)
+    wake.clear()
+
+
 def counting_dispatch_loop():
     """Own thread: checks students' files side by side, independent of whatever the printing loop is doing."""
     running: dict[str, tuple[threading.Thread, float, bool]] = {}  # job id -> (thread, started, uses_ai)
     runs: dict[str, list[float]] = {}  # job id -> when we started it (to catch a job that keeps coming back)
     last_warn, last_busy_log = 0.0, 0.0
     while True:
+        busy = False
         try:
             with hb_lock:
                 write_ok = hb["write_ok"]
@@ -776,6 +807,7 @@ def counting_dispatch_loop():
                     plain_running = sum(1 for _, _, uses_ai in running.values() if not uses_ai)
                     now = time.time()
                     for job in fetch_counting_jobs():
+                        busy = True
                         if len(running) >= COUNT_WORKERS:
                             break
                         jid = job["id"]
@@ -824,7 +856,7 @@ def counting_dispatch_loop():
         except Exception as e:
             print(f"[count-loop] unexpected error: {e}")
             traceback.print_exc()
-        time.sleep(COUNT_POLL_SECONDS)
+        wait_for_work(count_wake, busy or bool(running), COUNT_POLL_SECONDS)
 
 
 def storage_cleanup_loop():
@@ -847,14 +879,20 @@ def main_loop():
         socket.getaddrinfo(urlparse(SUPABASE_URL).hostname, 443, 0, socket.SOCK_STREAM)  # warm the DNS cache
     except OSError as e:
         print(f"[dns] first lookup failed ({e}); will retry")
+    global watcher
+    watcher = realtime_wake.JobWatcher(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, PRINTER_ID, on_job_change).start()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=keepwarm_loop, daemon=True).start()
     inspector.warm()  # pre-load the checking libraries once, so each upload starts instantly
     threading.Thread(target=counting_dispatch_loop, daemon=True).start()
     threading.Thread(target=storage_cleanup_loop, daemon=True).start()
-    last_warn = 0.0
+    print_loop()
 
+
+def print_loop():
+    last_warn = 0.0
     while True:
+        busy = False
         try:
             with hb_lock:
                 write_ok, printer_ok = hb["write_ok"], hb["printer_ok"]
@@ -866,6 +904,7 @@ def main_loop():
             elif printer_ok:
                 job = fetch_next_job()
                 if job:
+                    busy = True  # there may be more paid jobs queued behind it
                     try:
                         process_job(job)
                     except Exception as e:
@@ -880,7 +919,7 @@ def main_loop():
         except Exception as e:
             print(f"[loop] unexpected error: {e}")
             traceback.print_exc()
-        time.sleep(PRINT_POLL_SECONDS)
+        wait_for_work(print_wake, busy, PRINT_POLL_SECONDS)
 
 
 if __name__ == "__main__":

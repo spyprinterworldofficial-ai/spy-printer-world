@@ -17,7 +17,7 @@ declare global {
 const MAX_TOTAL_SIZE_BYTES = 350 * 1024 * 1024;
 const MAX_COPIES = 20;
 const LOW_PAPER_THRESHOLD = 10;
-const HEARTBEAT_STALE_MS = 20000; // the Pi heartbeats every ~5s; older than this means it's offline
+const HEARTBEAT_STALE_MS = 45000; // the Pi heartbeats every ~15s; older than this (3 missed beats) means it's offline
 const AI_SLOW_MS = 120000;
 
 type Category = 'PDF' | 'IMAGE' | 'PPT' | 'DOC' | 'BLANK';
@@ -909,8 +909,8 @@ export default function KioskPage() {
             item.aiMode
               ? `Pages to summarise (e.g. 1-5, 8, 12-15) — leave blank for all ${item.totalPages}`
               : lockedByGreen
-                ? 'Page selection is off while Green AI is on'
-                : `Print specific pages (e.g. 1-5, 8, 12-15) — leave blank for all ${item.totalPages}`
+              ? 'Page selection is off while Green AI is on'
+              : `Print specific pages (e.g. 1-5, 8, 12-15) — leave blank for all ${item.totalPages}`
           }
           defaultValue={item.pageRange ? item.pageRange.split(',').join(', ') : ''}
           onChange={(e) => updatePageRange(item.id, e.target.value)}
@@ -991,14 +991,14 @@ export default function KioskPage() {
                 {item.category === 'BLANK'
                   ? `${item.pageCount} sheet${item.pageCount === 1 ? '' : 's'}`
                   : item.aiMode
-                    ? item.aiState === 'ready'
-                      ? `${item.pageCount} pg summary`
-                      : `${item.totalPages} pg source`
-                    : item.greenAi && item.greenReady
-                      ? `${item.pageCount} pg (was ${item.totalPages})`
-                      : item.pageRange
-                        ? `${item.pageCount} of ${item.totalPages} pg`
-                        : `${item.pageCount} pg`}
+                  ? item.aiState === 'ready'
+                    ? `${item.pageCount} pg summary`
+                    : `${item.totalPages} pg source`
+                  : item.greenAi && item.greenReady
+                  ? `${item.pageCount} pg (was ${item.totalPages})`
+                  : item.pageRange
+                  ? `${item.pageCount} of ${item.totalPages} pg`
+                  : `${item.pageCount} pg`}
               </span>
             )}
             <button onClick={() => removeFile(item.id)} disabled={item.counting || busy} className="btn btn-sm btn-outline-danger border-0">
@@ -1106,30 +1106,30 @@ export default function KioskPage() {
 
       {/* Cheat sheet / executive summary: shown only when the printer reports it can run them (SUMMARY_AI=on on the Pi) */}
       {slmReady && (<>
-        <div className="d-flex align-items-center gap-2 mt-2">
-          <i className="bi bi-stars text-info"></i>
-          <span className="small text-secondary fw-semibold text-uppercase">AI tools</span>
-          <span className="badge bg-secondary">on-device</span>
-        </div>
-        <div className="row g-3">
-          {(Object.keys(AI_META) as AiMode[]).map((mode) => {
-            const meta = AI_META[mode];
-            const price = mode === 'CHEATSHEET' ? cfg.cheatsheetPrice : cfg.execsumPrice;
-            const enabled = canUpload && slmReady;
-            return (
-              <div className="col-12 col-md-6" key={mode}>
-                <button disabled={!enabled} onClick={() => setAiMode(mode)} className="category-card w-100 p-3 d-flex align-items-center gap-3 border-0 text-start" style={{ background: meta.gradient }}>
-                  <i className="bi bi-stars fs-1"></i>
-                  <span>
-                    <span className="d-block fw-bold">{meta.label}</span>
-                    <span className="d-block small">{meta.blurb}</span>
-                    <span className="d-block small fw-semibold">{slmReady ? `Flat ₹${price.toFixed(0)} per copy` : 'Not available on this printer yet'}</span>
-                  </span>
-                </button>
-              </div>
-            );
-          })}
-        </div>
+      <div className="d-flex align-items-center gap-2 mt-2">
+        <i className="bi bi-stars text-info"></i>
+        <span className="small text-secondary fw-semibold text-uppercase">AI tools</span>
+        <span className="badge bg-secondary">on-device</span>
+      </div>
+      <div className="row g-3">
+        {(Object.keys(AI_META) as AiMode[]).map((mode) => {
+          const meta = AI_META[mode];
+          const price = mode === 'CHEATSHEET' ? cfg.cheatsheetPrice : cfg.execsumPrice;
+          const enabled = canUpload && slmReady;
+          return (
+            <div className="col-12 col-md-6" key={mode}>
+              <button disabled={!enabled} onClick={() => setAiMode(mode)} className="category-card w-100 p-3 d-flex align-items-center gap-3 border-0 text-start" style={{ background: meta.gradient }}>
+                <i className="bi bi-stars fs-1"></i>
+                <span>
+                  <span className="d-block fw-bold">{meta.label}</span>
+                  <span className="d-block small">{meta.blurb}</span>
+                  <span className="d-block small fw-semibold">{slmReady ? `Flat ₹${price.toFixed(0)} per copy` : 'Not available on this printer yet'}</span>
+                </span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
       </>)}
       {aiReady && (
         <p className="small text-center text-success mb-0">
@@ -1188,10 +1188,10 @@ export default function KioskPage() {
             {aiMode
               ? `${AI_META[aiMode].label} · ${CATEGORY_META[selectedCategory].label}`
               : selectedCategory === 'BLANK'
-                ? 'Blank Pages'
-                : files.length > 0
-                  ? `Selected Files (${files.length})`
-                  : `Add your ${CATEGORY_META[selectedCategory].label} files`}
+              ? 'Blank Pages'
+              : files.length > 0
+              ? `Selected Files (${files.length})`
+              : `Add your ${CATEGORY_META[selectedCategory].label} files`}
           </h6>
         </div>
       </div>
