@@ -17,6 +17,7 @@ def check(n, c):
 # ---------------- fake Supabase Realtime (Phoenix protocol) ----------------
 srv_state = {"joins": [], "clients": [], "refuse": False, "heartbeats": 0}
 def handler(ws):
+    ws.socket.settimeout(None)  # like Supabase: an idle client is fine (the worker's global 15 s default applies here too)
     try:
         _handle(ws)
     except Exception:
@@ -86,6 +87,21 @@ W.process_job = lambda job: None
 n = len(calls["print"]); push("PAID"); time.sleep(2.6)
 check("while jobs are queued it keeps checking every second", len(calls["print"]) - n >= 3)
 
+# Realtime connected but silent (e.g. the table isn't published): the safety check finds an unannounced upload
+W.run_counting_job = lambda job, *a, **k: None
+sneak = [[{"id": "unannounced-1", "file_type": "PDF"}]]  # returned once, then nothing
+W.fetch_counting_jobs = lambda: calls["count"].append(time.time()) or (sneak.pop() if sneak else [])
+time.sleep(2.6)  # one idle safety check (2 s here)
+check("a job Realtime didn't announce: worker stops relying on Realtime", w.connected and w.trusted is False)
+time.sleep(0.6)
+n = len(calls["count"]); time.sleep(2.0)
+check(f"... and checks every few seconds instead ({len(calls['count']) - n} checks in 2 s)", len(calls["count"]) - n >= 3)
+push("COUNTING"); time.sleep(0.4)
+check("as soon as Realtime announces a change again, it is trusted again", w.trusted is True)
+time.sleep(0.5)
+n = len(calls["count"]); time.sleep(3.0)
+check(f"... and goes back to quiet polling ({len(calls['count']) - n} checks in 3 s)", len(calls["count"]) - n <= 2)
+
 # Realtime lost -> fall back to frequent checks (nothing missed)
 srv_state["refuse"] = True
 for ws in list(srv_state["clients"]):
@@ -99,6 +115,8 @@ for _ in range(80):
     if w.connected: break
     time.sleep(0.1)
 check("reconnects by itself", w.connected)
+joins = len(srv_state["joins"]); time.sleep(20)  # Supabase sends nothing while idle; the worker's 15 s socket default must not drop it
+check("an idle connection stays up (no reconnects in 20 s of silence)", w.connected and len(srv_state["joins"]) == joins)
 
 # requests per printer per day at the real settings, idle
 hb, idle = 86400 / 15, 86400 / 30

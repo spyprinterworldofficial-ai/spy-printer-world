@@ -17,6 +17,9 @@ class JobWatcher:
         self.url, self.key, self.printer_id = url, key, printer_id
         self.on_change, self.log = on_change, log  # on_change(status or None): None = "check everything"
         self.connected = False
+        # Connected isn't enough: the worker only relies on Realtime (and checks rarely) while it is actually
+        # announcing job changes. The worker sets this False when it finds a job Realtime didn't announce.
+        self.trusted = True
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -42,6 +45,10 @@ class JobWatcher:
         base = self.url.replace("https://", "wss://").replace("http://", "ws://").rstrip("/")
         with connect(f"{base}/realtime/v1/websocket?apikey={self.key}&vsn=1.0.0",
                      open_timeout=10, close_timeout=2) as ws:
+            # The worker sets a global 15 s socket timeout (so downloads can't hang). Supabase sends nothing while
+            # idle, so on some websockets versions that timeout would drop this connection every 15 s. Our own
+            # heartbeat below keeps it alive instead.
+            ws.socket.settimeout(None)
             payload = {"config": {"broadcast": {"self": False}, "presence": {"key": ""}, "private": False,
                                   "postgres_changes": [{"event": "*", "schema": "public", "table": "print_jobs",
                                                         "filter": f"printer_id=eq.{self.printer_id}"}]}}
@@ -69,6 +76,9 @@ class JobWatcher:
                     continue
                 ev, p = msg.get("event"), msg.get("payload") or {}
                 if ev == "postgres_changes":
+                    if not self.trusted:
+                        self.trusted = True
+                        self.log("[realtime] job changes are arriving again: back to instant pick-up, quiet polling")
                     rec = (p.get("data") or {}).get("record") or {}
                     self.on_change(rec.get("status"))
                 elif ev in ("phx_error", "phx_close") or (ev == "system" and p.get("status") == "error"):

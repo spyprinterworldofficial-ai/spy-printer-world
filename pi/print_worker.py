@@ -771,16 +771,22 @@ def on_job_change(status):
         print_wake.set()
 
 
-def wait_for_work(wake: threading.Event, busy: bool, fast: float):
-    """Fast while something is happening; otherwise wait for Realtime's nudge (or the idle safety check)."""
-    if busy:
-        timeout = fast
-    elif watcher is not None and watcher.connected:
-        timeout = IDLE_POLL_SECONDS
-    else:
-        timeout = FALLBACK_POLL_SECONDS
-    wake.wait(timeout)
+def wait_for_work(wake: threading.Event, busy: bool, fast: float) -> bool:
+    """Fast while something is happening; otherwise wait for Realtime's nudge (or the idle safety check).
+    Returns True if it relied on Realtime and nothing was announced (so the next check can tell if it missed one)."""
+    relying = not busy and watcher is not None and watcher.connected and watcher.trusted
+    timeout = fast if busy else IDLE_POLL_SECONDS if relying else FALLBACK_POLL_SECONDS
+    woke = wake.wait(timeout)
     wake.clear()
+    return relying and not woke
+
+
+def realtime_missed(what: str):
+    """The safety check found work that Realtime never announced: stop relying on it until it delivers again."""
+    if watcher is not None and watcher.trusted:
+        watcher.trusted = False
+        print(f"[realtime] connected, but a new {what} wasn't announced — checking every "
+              f"{FALLBACK_POLL_SECONDS:g} s until Realtime delivers job changes again")
 
 
 def counting_dispatch_loop():
@@ -788,6 +794,7 @@ def counting_dispatch_loop():
     running: dict[str, tuple[threading.Thread, float, bool]] = {}  # job id -> (thread, started, uses_ai)
     runs: dict[str, list[float]] = {}  # job id -> when we started it (to catch a job that keeps coming back)
     last_warn, last_busy_log = 0.0, 0.0
+    unannounced = False
     while True:
         busy = False
         try:
@@ -808,6 +815,9 @@ def counting_dispatch_loop():
                     now = time.time()
                     for job in fetch_counting_jobs():
                         busy = True
+                        if unannounced:
+                            realtime_missed("upload")
+                            unannounced = False
                         if len(running) >= COUNT_WORKERS:
                             break
                         jid = job["id"]
@@ -856,7 +866,7 @@ def counting_dispatch_loop():
         except Exception as e:
             print(f"[count-loop] unexpected error: {e}")
             traceback.print_exc()
-        wait_for_work(count_wake, busy or bool(running), COUNT_POLL_SECONDS)
+        unannounced = wait_for_work(count_wake, busy or bool(running), COUNT_POLL_SECONDS)
 
 
 def storage_cleanup_loop():
@@ -891,6 +901,7 @@ def main_loop():
 
 def print_loop():
     last_warn = 0.0
+    unannounced = False
     while True:
         busy = False
         try:
@@ -905,6 +916,8 @@ def print_loop():
                 job = fetch_next_job()
                 if job:
                     busy = True  # there may be more paid jobs queued behind it
+                    if unannounced:
+                        realtime_missed("payment")
                     try:
                         process_job(job)
                     except Exception as e:
@@ -919,7 +932,7 @@ def print_loop():
         except Exception as e:
             print(f"[loop] unexpected error: {e}")
             traceback.print_exc()
-        wait_for_work(print_wake, busy, PRINT_POLL_SECONDS)
+        unannounced = wait_for_work(print_wake, busy, PRINT_POLL_SECONDS)
 
 
 if __name__ == "__main__":
