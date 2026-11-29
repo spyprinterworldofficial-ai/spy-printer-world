@@ -1,4 +1,4 @@
-// The Pi worker heartbeats every ~5 seconds while running. If we haven't
+// The Pi worker heartbeats every 15 seconds while running (it was every ~5 s before the quiet-polling update). If we haven't
 // heard from it recently, treat it as offline regardless of what the last
 // stored pi_internet_online/pi_printer_connected values say — a Pi that's
 // been switched off can't update its own row to say so, so those flags
@@ -6,7 +6,7 @@
 // bug showed up first on the kiosk website ("Printer Ready" shown even
 // with the Pi powered off) and turned out to affect this app's status
 // dots too, since they were reading the raw flags directly.
-const HEARTBEAT_STALE_MS = 20000;
+const HEARTBEAT_STALE_MS = 45000; // 3 missed heartbeats, same as the kiosk website
 
 export function isHeartbeatFresh(lastHeartbeat) {
   if (!lastHeartbeat) return false;

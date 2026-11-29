@@ -8,6 +8,7 @@ import printersRoutes from './routes/printers.js';
 import financeRoutes from './routes/finance.js';
 import devicesRoutes from './routes/devices.js';
 import usersRoutes from './routes/users.js';
+import updatesRoutes from './routes/updates.js';
 import { requireAuth } from './middleware/auth.js';
 
 export const app = express();
@@ -25,5 +26,6 @@ app.use('/printers', requireAuth, printersRoutes);
 app.use('/finance', requireAuth, financeRoutes);
 app.use('/devices', requireAuth, devicesRoutes);
 app.use('/users', requireAuth, usersRoutes); // super admin only (enforced in the router)
+app.use('/updates', requireAuth, updatesRoutes); // printer software updates, super admin only (enforced in the router)
 
 app.get('/health', (_req, res) => res.json({ ok: true }));

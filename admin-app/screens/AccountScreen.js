@@ -62,6 +62,11 @@ export default function AccountScreen({ navigation }) {
           <Text style={styles.secondaryText}>Manage users &amp; printer access</Text>
         </TouchableOpacity>
       )}
+      {isSuper && (
+        <TouchableOpacity style={styles.secondary} onPress={() => navigation.navigate('PrinterUpdates')}>
+          <Text style={styles.secondaryText}>Update printer software</Text>
+        </TouchableOpacity>
+      )}
 
       <View style={styles.card}>
         <Text style={styles.section}>Change password</Text>

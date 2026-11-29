@@ -33,4 +33,9 @@ export const adminApi = {
   vendorsOverview: (month) => call(`/users/vendors/overview${month ? `?month=${month}` : ''}`),
   pauseVendor: (id, printers) => call(`/users/${id}/pause`, { method: 'POST', body: { printers } }),
   resumeVendor: (id) => call(`/users/${id}/resume`, { method: 'POST' }),
+
+  // Printer software updates (super admin): every Pi pulls the latest code from GitHub, tests it and restarts.
+  printerUpdates: () => call('/updates'),
+  requestPrinterUpdate: (printerIds) =>
+    call('/updates', { method: 'POST', body: printerIds?.length ? { printerIds } : {} }),
 };

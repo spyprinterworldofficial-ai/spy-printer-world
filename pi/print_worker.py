@@ -17,6 +17,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -38,6 +39,7 @@ except Exception as e:  # missing libs on a Pi that hasn't been upgraded yet
     print(f"[startup] AI features disabled: {e}")
 
 import realtime_wake
+import remote_update
 import inspector  # mandatory: nothing reaches the printer without passing it (fail closed)
 from inspector import FileRejected
 
@@ -623,6 +625,7 @@ def run_counting_job(job: dict):
         _run_counting_job(job)
     finally:
         supabase.give_back()
+        _Busy().__exit__()
 
 
 def _run_counting_job(job: dict):
@@ -761,6 +764,27 @@ def process_job(job: dict):
 
 count_wake, print_wake = threading.Event(), threading.Event()
 watcher = None  # realtime_wake.JobWatcher, started in main_loop
+updater = None  # remote_update.Updater: "Update all printers" from the admin app
+
+# Jobs being printed / checked right now: a remote update restarts the worker only when this is 0.
+_active, _active_lock = 0, threading.Lock()
+
+
+class _Busy:
+    def __enter__(self):
+        global _active
+        with _active_lock:
+            _active += 1
+
+    def __exit__(self, *exc):
+        global _active
+        with _active_lock:
+            _active -= 1
+
+
+def paused() -> bool:
+    """An update is waiting to restart the worker: finish what's running, start nothing new."""
+    return updater is not None and updater.pausing
 
 
 def on_job_change(status):
@@ -809,7 +833,7 @@ def counting_dispatch_loop():
                     del running[jid]
 
                 # Only one AI (Ollama) job at a time, since it needs the CPU cores; everything else runs in parallel.
-                if len(running) < COUNT_WORKERS:
+                if len(running) < COUNT_WORKERS and not paused():
                     ai_running = any(uses_ai for _, _, uses_ai in running.values())
                     plain_running = sum(1 for _, _, uses_ai in running.values() if not uses_ai)
                     now = time.time()
@@ -839,6 +863,7 @@ def counting_dispatch_loop():
                             plain_ok = not uses_ai and plain_running == 0 and mem >= 200
                             if mem < MIN_FREE_MB_TO_START and not plain_ok:
                                 continue
+                        _Busy().__enter__()  # counted from now; run_counting_job counts it down when done
                         t = threading.Thread(target=run_counting_job, args=(job,), daemon=True)
                         running[jid] = (t, now, uses_ai)
                         runs[jid] = recent + [now]
@@ -889,8 +914,11 @@ def main_loop():
         socket.getaddrinfo(urlparse(SUPABASE_URL).hostname, 443, 0, socket.SOCK_STREAM)  # warm the DNS cache
     except OSError as e:
         print(f"[dns] first lookup failed ({e}); will retry")
-    global watcher
-    watcher = realtime_wake.JobWatcher(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, PRINTER_ID, on_job_change).start()
+    global watcher, updater
+    updater = remote_update.Updater(new_client, PRINTER_ID, idle=lambda: _active == 0,
+                                    healthy=lambda: hb["write_ok"]).start()
+    watcher = realtime_wake.JobWatcher(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, PRINTER_ID, on_job_change,
+                                       on_update=updater.poke).start()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=keepwarm_loop, daemon=True).start()
     inspector.warm()  # pre-load the checking libraries once, so each upload starts instantly
@@ -912,14 +940,15 @@ def print_loop():
                 if time.time() - last_warn > 30:
                     print("[loop] can't reach Supabase — waiting (heartbeat thread is retrying)")
                     last_warn = time.time()
-            elif printer_ok:
+            elif printer_ok and not paused():
                 job = fetch_next_job()
                 if job:
                     busy = True  # there may be more paid jobs queued behind it
                     if unannounced:
                         realtime_missed("payment")
                     try:
-                        process_job(job)
+                        with _Busy():
+                            process_job(job)
                     except Exception as e:
                         print(f"[job {job['id']}] FAILED: {e}")
                         traceback.print_exc()
@@ -936,4 +965,7 @@ def print_loop():
 
 
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:  # remote update: the new code loads its settings and every module, then stops
+        print(f"selftest ok: printer {PRINTER_ID}, modules loaded")
+        sys.exit(0)
     main_loop()

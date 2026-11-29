@@ -13,9 +13,11 @@ from websockets.sync.client import connect
 
 
 class JobWatcher:
-    def __init__(self, url: str, key: str, printer_id: str, on_change, log=print):
+    def __init__(self, url: str, key: str, printer_id: str, on_change, log=print, on_update=None):
         self.url, self.key, self.printer_id = url, key, printer_id
         self.on_change, self.log = on_change, log  # on_change(status or None): None = "check everything"
+        self.on_update = on_update  # "update this printer" requests from the admin app (own channel, optional)
+        self._update_warned = False
         self.connected = False
         # Connected isn't enough: the worker only relies on Realtime (and checks rarely) while it is actually
         # announcing job changes. The worker sets this False when it finds a job Realtime didn't announce.
@@ -66,7 +68,17 @@ class JobWatcher:
             self.connected = True
             self.log("[realtime] connected: uploads and payments reach this Pi instantly")
             self.on_change(None)
-            ref = 1
+            # Update requests on their own channel: if that table is missing (SQL not run yet), only this one fails.
+            up_topic = f"realtime:pi-updates-{self.printer_id}"
+            if self.on_update:
+                up = {"config": {"broadcast": {"self": False}, "presence": {"key": ""}, "private": False,
+                                 "postgres_changes": [{"event": "INSERT", "schema": "public", "table": "printer_updates",
+                                                       "filter": f"printer_id=eq.{self.printer_id}"}]}}
+                if self.key.startswith("eyJ"):
+                    up["access_token"] = self.key
+                ws.send(json.dumps({"topic": up_topic, "event": "phx_join", "ref": "2", "join_ref": "2", "payload": up}))
+                self.on_update()  # catch a request made while disconnected
+            ref = 2
             while True:
                 try:
                     msg = json.loads(ws.recv(timeout=25))
@@ -75,6 +87,13 @@ class JobWatcher:
                     ws.send(json.dumps({"topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": str(ref)}))
                     continue
                 ev, p = msg.get("event"), msg.get("payload") or {}
+                if msg.get("topic") == up_topic:
+                    if ev == "postgres_changes":
+                        self.on_update()
+                    elif ev == "phx_reply" and p.get("status") != "ok" and not self._update_warned:
+                        self._update_warned = True
+                        self.log(f"[realtime] update requests not available ({p.get('response')}) — run the remote-update SQL; checking every 5 min instead")
+                    continue
                 if ev == "postgres_changes":
                     if not self.trusted:
                         self.trusted = True
